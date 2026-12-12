@@ -6,9 +6,6 @@ use chrono::{DateTime, Duration, Utc};
 pub use fsrs::MemoryState;
 use fsrs::FSRS;
 
-/// The longest interval FSRS may schedule, so a very low target retention cannot overflow a date.
-const MAX_INTERVAL_DAYS: f64 = 36_500.0;
-
 static SCHEDULER: LazyLock<FSRS> = LazyLock::new(FSRS::default);
 
 /// How well the learner recalled a Word in a Review.
@@ -57,10 +54,8 @@ pub fn schedule(
             state: item.memory,
             reviewed_at: now,
         },
-        due_at: now
-            + Duration::milliseconds(
-                (f64::from(item.interval).min(MAX_INTERVAL_DAYS) * 86_400_000.0) as i64,
-            ),
+        // FSRS caps intervals at 36,500 days, so even a very low target retention fits a date.
+        due_at: now + Duration::milliseconds((f64::from(item.interval) * 86_400_000.0) as i64),
     }
 }
 
