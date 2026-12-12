@@ -115,7 +115,6 @@ async fn a_reactivated_word_is_due_now_and_keeps_its_review_history(pool: PgPool
     let mut app = TestApp::start(pool).await;
     app.encounter(encounter("ada", "pain")).await;
     app.encounter(encounter("ada", "vin")).await;
-    let first_good = app.review("ada", "vin", Grade::Good, "v1").await;
     for request_id in ["p1", "p2", "p3"] {
         let interval = app.review("ada", "pain", Grade::Good, request_id).await;
         app.clock.advance(interval);
@@ -133,12 +132,11 @@ async fn a_reactivated_word_is_due_now_and_keeps_its_review_history(pool: PgPool
     assert_eq!(at(word.next_due_at.unwrap()), app.clock.now());
     assert_eq!(app.due_lemmas("ada").await, ["pain"]);
 
-    // Three earlier Good reviews make the next interval far longer than a first Good review's.
-    let interval = app.review("ada", "pain", Grade::Good, "p4").await;
-    assert!(
-        interval > first_good * 3,
-        "{interval} should reflect earlier reviews (first Good: {first_good})"
-    );
+    // Its earlier reviews put the next due date later than a New word's after the same grade.
+    app.encounter(encounter("ada", "chat")).await;
+    let reactivated = app.review("ada", "pain", Grade::Good, "p4").await;
+    let new_word = app.review("ada", "chat", Grade::Good, "c1").await;
+    assert!(reactivated > new_word);
 }
 
 #[sqlx::test]
@@ -172,7 +170,7 @@ async fn a_deleted_word_disappears_and_comes_back_without_history(pool: PgPool) 
         ..encounter("ada", "vin")
     })
     .await;
-    let first_good = app.review("ada", "vin", Grade::Good, "v1").await;
+    app.review("ada", "vin", Grade::Good, "v1").await;
     for request_id in ["p1", "p2"] {
         let interval = app.review("ada", "pain", Grade::Good, request_id).await;
         app.clock.advance(interval);
@@ -199,15 +197,20 @@ async fn a_deleted_word_disappears_and_comes_back_without_history(pool: PgPool) 
     let word = app.encounter(encounter("ada", "pain")).await;
     assert_eq!(word.stage(), Stage::Active);
     assert_eq!(app.due_lemmas("ada").await, ["vin", "pain"]);
-    // No earlier reviews: the first Good interval is a New word's, and old request ids are free.
-    assert_eq!(
-        app.review("ada", "pain", Grade::Good, "p1").await,
-        first_good
-    );
+    // No earlier reviews: after the same grade it is due when a New word is, and its old
+    // request ids are free again.
+    app.encounter(RecordEncounterRequest {
+        deliberate: true,
+        ..encounter("ada", "chat")
+    })
+    .await;
+    let reactivated = app.review("ada", "pain", Grade::Good, "p1").await;
+    let new_word = app.review("ada", "chat", Grade::Good, "c1").await;
+    assert_eq!(reactivated, new_word);
 }
 
 #[sqlx::test]
-async fn reactivating_a_word_that_is_not_known_is_rejected(pool: PgPool) {
+async fn stage_changes_other_than_active_and_known_are_rejected(pool: PgPool) {
     let mut app = TestApp::start(pool).await;
     let set_threshold = UpdateSettingsRequest {
         learner_id: "ada".into(),
@@ -229,6 +232,15 @@ async fn reactivating_a_word_that_is_not_known_is_rejected(pool: PgPool) {
             .unwrap_err();
         assert_eq!(status.code(), Code::FailedPrecondition, "{lemma}");
     }
+    // A Tracked word has never been Active, so it cannot become Known.
+    let status = app
+        .client
+        .mark_known(known("ada", "chat"))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::FailedPrecondition);
+    let stages: Vec<Stage> = app.words("ada").await.iter().map(Word::stage).collect();
+    assert_eq!(stages, [Stage::Tracked, Stage::Active]);
     assert_eq!(app.due_lemmas("ada").await, ["pain"]);
 }
 

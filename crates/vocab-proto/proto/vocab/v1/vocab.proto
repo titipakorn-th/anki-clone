@@ -25,7 +25,7 @@ service VocabularyReview {
   // Removes a Learner and all their data: settings, Words, meanings, Encounters and Reviews.
   // Erasing an unknown Learner succeeds and does nothing.
   rpc EraseLearner(EraseLearnerRequest) returns (EraseLearnerResponse);
-  // Makes a Word Known: it stops coming up for review but still collects Encounters.
+  // Makes an Active Word Known: it stops coming up for review but still collects Encounters.
   rpc MarkKnown(MarkKnownRequest) returns (MarkKnownResponse);
   // Makes a Known Word Active again with its previous schedule, due immediately.
   rpc Reactivate(ReactivateRequest) returns (ReactivateResponse);
