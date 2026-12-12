@@ -39,6 +39,7 @@ impl TestApp {
         let request = UpdateSettingsRequest {
             learner_id: learner.into(),
             encounter_threshold: Some(threshold),
+            ..Default::default()
         };
         self.client.update_settings(request).await.unwrap();
     }

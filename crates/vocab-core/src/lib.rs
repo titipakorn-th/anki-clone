@@ -51,6 +51,31 @@ pub fn is_valid_encounter_threshold(encounter_threshold: u32) -> bool {
     encounter_threshold >= 1
 }
 
+/// The daily new-word limit of a new learner.
+pub const DEFAULT_DAILY_NEW_WORD_LIMIT: i32 = 20;
+
+/// The timezone of a new learner, whose day therefore starts at midnight UTC.
+pub const DEFAULT_TIMEZONE: &str = "UTC";
+
+/// The target retention of a new learner.
+pub const DEFAULT_TARGET_RETENTION: f64 = 0.9;
+
+/// Whether a learner may set this daily new-word limit: 0 introduces no New words.
+pub fn is_valid_daily_new_word_limit(limit: i32) -> bool {
+    limit >= 0
+}
+
+/// Whether a learner may set this target retention: a probability strictly between 0 and 1.
+pub fn is_valid_target_retention(target_retention: f64) -> bool {
+    target_retention > 0.0 && target_retention < 1.0
+}
+
+/// How many more New words a learner may be introduced to today, given how many they have
+/// already reviewed for the first time today.
+pub fn new_words_remaining(daily_new_word_limit: i32, first_reviewed_today: i64) -> i64 {
+    (i64::from(daily_new_word_limit) - first_reviewed_today).max(0)
+}
+
 /// Normalises a lemma so that Words match regardless of case and Unicode form
 /// (ADR 0001): Unicode NFC plus case folding.
 pub fn normalise_lemma(lemma: &str) -> String {
