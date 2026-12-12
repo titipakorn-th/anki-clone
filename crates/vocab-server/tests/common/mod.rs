@@ -7,15 +7,30 @@ use chrono::{TimeZone, Utc};
 use sqlx::PgPool;
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
-use tonic::transport::{Channel, Server};
-use vocab_proto::v1::{
-    vocabulary_review_client::VocabularyReviewClient,
-    vocabulary_review_server::VocabularyReviewServer, RecordEncounterRequest,
+use tonic::{
+    metadata::MetadataValue, service::interceptor::InterceptedService, transport::Channel, Request,
+    Status,
 };
-use vocab_server::{ManualClock, VocabularyReviewService};
+use vocab_proto::v1::{vocabulary_review_client::VocabularyReviewClient, RecordEncounterRequest};
+use vocab_server::{router, AuthTokens, ManualClock, VocabularyReviewService};
+
+pub const TOKEN: &str = "test-token";
+
+type Authenticate = fn(Request<()>) -> Result<Request<()>, Status>;
+pub type Client = VocabularyReviewClient<InterceptedService<Channel, Authenticate>>;
+
+// tonic interceptors must return tonic::Status, so boxing it is not an option.
+#[allow(clippy::result_large_err)]
+fn authenticate(mut req: Request<()>) -> Result<Request<()>, Status> {
+    let value = MetadataValue::try_from(format!("Bearer {TOKEN}")).unwrap();
+    req.metadata_mut().insert("authorization", value);
+    Ok(req)
+}
 
 pub struct TestApp {
-    pub client: VocabularyReviewClient<Channel>,
+    pub client: Client,
+    #[allow(dead_code)] // only auth and health tests open their own channels
+    pub channel: Channel,
     #[allow(dead_code)] // only tests that depend on time read it
     pub clock: ManualClock,
 }
@@ -27,15 +42,24 @@ impl TestApp {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let tokens = AuthTokens::parse(TOKEN).unwrap();
         tokio::spawn(
-            Server::builder()
-                .add_service(VocabularyReviewServer::new(service))
+            router(service, tokens)
+                .await
                 .serve_with_incoming(TcpListenerStream::new(listener)),
         );
-        let client = VocabularyReviewClient::connect(format!("http://{addr}"))
+        let channel = Channel::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
             .await
             .unwrap();
-        Self { client, clock }
+        let client =
+            VocabularyReviewClient::with_interceptor(channel.clone(), authenticate as Authenticate);
+        Self {
+            client,
+            channel,
+            clock,
+        }
     }
 }
 

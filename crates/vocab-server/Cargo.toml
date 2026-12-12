@@ -12,5 +12,9 @@ tokio.workspace = true
 chrono = "0.4"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "chrono", "macros", "migrate"] }
 
+tonic-health = "0.12"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
 [dev-dependencies]
 tokio-stream = { version = "0.1", features = ["net"] }
