@@ -20,6 +20,9 @@ service VocabularyReview {
   rpc GetDueWords(GetDueWordsRequest) returns (GetDueWordsResponse);
   // Records a Review of an Active Word and schedules its next one with FSRS.
   rpc SubmitReview(SubmitReviewRequest) returns (SubmitReviewResponse);
+  // Removes a Learner and all their data: settings, Words, meanings, Encounters and Reviews.
+  // Erasing an unknown Learner succeeds and does nothing.
+  rpc EraseLearner(EraseLearnerRequest) returns (EraseLearnerResponse);
 }
 
 enum Stage {
@@ -141,3 +144,9 @@ message SubmitReviewResponse {
   // When the reviewed Word is next due.
   google.protobuf.Timestamp next_due_at = 1;
 }
+
+message EraseLearnerRequest {
+  string learner_id = 1;
+}
+
+message EraseLearnerResponse {}
