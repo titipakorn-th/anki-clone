@@ -25,6 +25,12 @@ service VocabularyReview {
   // Removes a Learner and all their data: settings, Words, meanings, Encounters and Reviews.
   // Erasing an unknown Learner succeeds and does nothing.
   rpc EraseLearner(EraseLearnerRequest) returns (EraseLearnerResponse);
+  // Makes an Active Word Known: it stops coming up for review but still collects Encounters.
+  rpc MarkKnown(MarkKnownRequest) returns (MarkKnownResponse);
+  // Makes a Known Word Active again with its previous schedule, due immediately.
+  rpc Reactivate(ReactivateRequest) returns (ReactivateResponse);
+  // Erases a Word with its meanings, Encounters and Reviews. Meeting it again starts a new Word.
+  rpc DeleteWord(DeleteWordRequest) returns (DeleteWordResponse);
 }
 
 enum Stage {
@@ -165,3 +171,31 @@ message EraseLearnerRequest {
 }
 
 message EraseLearnerResponse {}
+
+message MarkKnownRequest {
+  string learner_id = 1;
+  string target_language = 2;
+  string lemma = 3;
+}
+
+message MarkKnownResponse {
+  Word word = 1;
+}
+
+message ReactivateRequest {
+  string learner_id = 1;
+  string target_language = 2;
+  string lemma = 3;
+}
+
+message ReactivateResponse {
+  Word word = 1;
+}
+
+message DeleteWordRequest {
+  string learner_id = 1;
+  string target_language = 2;
+  string lemma = 3;
+}
+
+message DeleteWordResponse {}

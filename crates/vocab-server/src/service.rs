@@ -11,9 +11,10 @@ use vocab_core::{
     DEFAULT_TIMEZONE,
 };
 use vocab_proto::v1::{
-    self as pb, vocabulary_review_server::VocabularyReview, DueWord, EraseLearnerRequest,
-    EraseLearnerResponse, GetDueWordsRequest, GetDueWordsResponse, GetSettingsRequest,
-    GetSettingsResponse, ListWordsRequest, ListWordsResponse, RecordEncounterRequest,
+    self as pb, vocabulary_review_server::VocabularyReview, DeleteWordRequest, DeleteWordResponse,
+    DueWord, EraseLearnerRequest, EraseLearnerResponse, GetDueWordsRequest, GetDueWordsResponse,
+    GetSettingsRequest, GetSettingsResponse, ListWordsRequest, ListWordsResponse, MarkKnownRequest,
+    MarkKnownResponse, ReactivateRequest, ReactivateResponse, RecordEncounterRequest,
     RecordEncounterResponse, SubmitReviewRequest, SubmitReviewResponse, UpdateSettingsRequest,
     UpdateSettingsResponse,
 };
@@ -483,7 +484,7 @@ impl VocabularyReview for VocabularyReviewService {
             return Ok(reviewed(due_at));
         }
         let Some(word) = word else {
-            return Err(Status::not_found("the learner has no such word"));
+            return Err(no_such_word());
         };
         if parse_stage(&word.stage)? != Stage::Active {
             return Err(Status::failed_precondition(format!(
@@ -554,6 +555,97 @@ impl VocabularyReview for VocabularyReviewService {
             .await
             .map_err(internal)?;
         Ok(Response::new(EraseLearnerResponse {}))
+    }
+
+    async fn mark_known(
+        &self,
+        request: Request<MarkKnownRequest>,
+    ) -> Result<Response<MarkKnownResponse>, Status> {
+        let req = request.into_inner();
+        let lemma = word_lemma(&req.learner_id, &req.target_language, &req.lemma)?;
+        // Only Active ↔ Known; the FSRS state stays on the Word, so Reactivate can restore it.
+        let updated: Option<(i64,)> = sqlx::query_as(
+            "UPDATE words SET stage = $4
+             WHERE learner_id = $1 AND target_language = $2 AND lemma = $3
+               AND stage IN ($4, $5)
+             RETURNING id",
+        )
+        .bind(&req.learner_id)
+        .bind(&req.target_language)
+        .bind(&lemma)
+        .bind(Stage::Known.as_str())
+        .bind(Stage::Active.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(internal)?;
+        let Some((word_id,)) = updated else {
+            let stage = self
+                .stage_of(&req.learner_id, &req.target_language, &lemma)
+                .await?;
+            return Err(Status::failed_precondition(format!(
+                "only Active words can be marked Known; this word is {stage}"
+            )));
+        };
+        let word = self.word(&req.learner_id, word_id).await?;
+        Ok(Response::new(MarkKnownResponse { word }))
+    }
+
+    async fn reactivate(
+        &self,
+        request: Request<ReactivateRequest>,
+    ) -> Result<Response<ReactivateResponse>, Status> {
+        let req = request.into_inner();
+        let lemma = word_lemma(&req.learner_id, &req.target_language, &req.lemma)?;
+        let now = self.clock.now();
+        // A reviewed Word keeps its FSRS memory and is due now; a Word never reviewed stays a
+        // New word.
+        let updated: Option<(i64,)> = sqlx::query_as(
+            "UPDATE words SET stage = $4, due_at = CASE WHEN due_at IS NOT NULL THEN $6 END
+             WHERE learner_id = $1 AND target_language = $2 AND lemma = $3 AND stage = $5
+             RETURNING id",
+        )
+        .bind(&req.learner_id)
+        .bind(&req.target_language)
+        .bind(&lemma)
+        .bind(Stage::Active.as_str())
+        .bind(Stage::Known.as_str())
+        .bind(now)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(internal)?;
+        let Some((word_id,)) = updated else {
+            let stage = self
+                .stage_of(&req.learner_id, &req.target_language, &lemma)
+                .await?;
+            return Err(Status::failed_precondition(format!(
+                "only Known words can be reactivated; this word is {stage}"
+            )));
+        };
+        let word = self.word(&req.learner_id, word_id).await?;
+        Ok(Response::new(ReactivateResponse { word }))
+    }
+
+    async fn delete_word(
+        &self,
+        request: Request<DeleteWordRequest>,
+    ) -> Result<Response<DeleteWordResponse>, Status> {
+        let req = request.into_inner();
+        let lemma = word_lemma(&req.learner_id, &req.target_language, &req.lemma)?;
+        // Meanings, Encounters and Reviews go with it (ON DELETE CASCADE).
+        let deleted = sqlx::query(
+            "DELETE FROM words WHERE learner_id = $1 AND target_language = $2 AND lemma = $3",
+        )
+        .bind(&req.learner_id)
+        .bind(&req.target_language)
+        .bind(&lemma)
+        .execute(&self.pool)
+        .await
+        .map_err(internal)?
+        .rows_affected();
+        if deleted == 0 {
+            return Err(no_such_word());
+        }
+        Ok(Response::new(DeleteWordResponse {}))
     }
 }
 
@@ -682,6 +774,26 @@ impl VocabularyReviewService {
         Ok(words.into_iter().next().map(|(_, word)| word))
     }
 
+    /// The stored stage of a learner's Word, to explain why a stage change was refused.
+    async fn stage_of(
+        &self,
+        learner_id: &str,
+        target_language: &str,
+        lemma: &str,
+    ) -> Result<String, Status> {
+        let stage: Option<(String,)> = sqlx::query_as(
+            "SELECT stage FROM words
+             WHERE learner_id = $1 AND target_language = $2 AND lemma = $3",
+        )
+        .bind(learner_id)
+        .bind(target_language)
+        .bind(lemma)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(internal)?;
+        stage.map(|(stage,)| stage).ok_or_else(no_such_word)
+    }
+
     /// Reads Words paired with their ids. Never writes.
     async fn list(&self, query: WordQuery<'_>) -> Result<Vec<(i64, pb::Word)>, Status> {
         let rows: Vec<WordRow> = sqlx::query_as(
@@ -735,6 +847,18 @@ fn require(field: &str, value: &str) -> Result<(), Status> {
         )));
     }
     Ok(())
+}
+
+/// Validates the fields that name one of a learner's Words and returns its normalised lemma.
+fn word_lemma(learner_id: &str, target_language: &str, lemma: &str) -> Result<String, Status> {
+    require("learner_id", learner_id)?;
+    require("target_language", target_language)?;
+    require("lemma", lemma)?;
+    Ok(normalise_lemma(lemma))
+}
+
+fn no_such_word() -> Status {
+    Status::not_found("the learner has no such word")
 }
 
 fn internal(err: impl std::fmt::Display) -> Status {
