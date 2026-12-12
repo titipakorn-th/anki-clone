@@ -44,6 +44,11 @@ impl Stage {
 /// The encounter threshold of a new learner.
 pub const DEFAULT_ENCOUNTER_THRESHOLD: u32 = 1;
 
+/// Whether a learner may set this encounter threshold: a Word needs at least one encounter.
+pub fn is_valid_encounter_threshold(encounter_threshold: u32) -> bool {
+    encounter_threshold >= 1
+}
+
 /// Normalises a lemma so that Words match regardless of case and Unicode form
 /// (ADR 0001): Unicode NFC plus case folding.
 pub fn normalise_lemma(lemma: &str) -> String {

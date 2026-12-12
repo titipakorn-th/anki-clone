@@ -200,7 +200,7 @@ async fn invalid_settings_requests_are_rejected(pool: PgPool) {
     let mut app = TestApp::start(pool).await;
     set_threshold(&mut app, "ada", 3).await;
 
-    for threshold in [0, u32::MAX] {
+    for threshold in [0, i32::MAX as u32 + 1, u32::MAX] {
         let request = UpdateSettingsRequest {
             learner_id: "ada".into(),
             encounter_threshold: Some(threshold),
@@ -209,6 +209,13 @@ async fn invalid_settings_requests_are_rejected(pool: PgPool) {
         assert_eq!(status.code(), Code::InvalidArgument, "{threshold}");
     }
     assert_eq!(settings(&mut app, "ada").await.encounter_threshold, 3);
+    let largest = i32::MAX as u32;
+    assert_eq!(
+        set_threshold(&mut app, "ada", largest)
+            .await
+            .encounter_threshold,
+        largest
+    );
 
     let status = app
         .client

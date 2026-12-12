@@ -2,7 +2,9 @@ use std::sync::Arc;
 
 use sqlx::PgPool;
 use tonic::{Request, Response, Status};
-use vocab_core::{normalise_lemma, Stage, DEFAULT_ENCOUNTER_THRESHOLD};
+use vocab_core::{
+    is_valid_encounter_threshold, normalise_lemma, Stage, DEFAULT_ENCOUNTER_THRESHOLD,
+};
 use vocab_proto::v1::{
     self as pb, vocabulary_review_server::VocabularyReview, GetSettingsRequest,
     GetSettingsResponse, ListWordsRequest, ListWordsResponse, RecordEncounterRequest,
@@ -128,8 +130,8 @@ impl VocabularyReview for VocabularyReviewService {
             .map_err(internal)?;
             let stage = parse_stage(&stage)?;
             let next = stage.after_encounters(
-                count_to_u32(encounter_count)?,
-                threshold_to_u32(threshold)?,
+                to_u32(encounter_count)?,
+                to_u32(threshold.into())?,
                 req.deliberate,
             );
             if next != stage {
@@ -205,7 +207,7 @@ impl VocabularyReview for VocabularyReviewService {
                 .await
                 .map_err(internal)?;
         let encounter_threshold = match threshold {
-            Some((threshold,)) => threshold_to_u32(threshold)?,
+            Some((threshold,)) => to_u32(threshold.into())?,
             None => DEFAULT_ENCOUNTER_THRESHOLD,
         };
         Ok(Response::new(GetSettingsResponse {
@@ -223,37 +225,39 @@ impl VocabularyReview for VocabularyReviewService {
         require("learner_id", &req.learner_id)?;
         let new_threshold = req
             .encounter_threshold
-            .map(|t| {
-                i32::try_from(t).ok().filter(|t| *t >= 1).ok_or_else(|| {
-                    Status::invalid_argument("encounter_threshold must be at least 1")
+            .map(|threshold| {
+                if !is_valid_encounter_threshold(threshold) {
+                    return Err(Status::invalid_argument(
+                        "encounter_threshold must be at least 1",
+                    ));
+                }
+                i32::try_from(threshold).map_err(|_| {
+                    Status::invalid_argument(format!(
+                        "encounter_threshold must be at most {}",
+                        i32::MAX
+                    ))
                 })
             })
             .transpose()?;
         let now = self.clock.now();
 
         let mut tx = self.pool.begin().await.map_err(internal)?;
-        let (threshold,): (i32,) = sqlx::query_as(
-            "INSERT INTO learners (id, created_at) VALUES ($1, $2)
-             ON CONFLICT (id) DO UPDATE SET encounter_threshold = learners.encounter_threshold
+        // Creates the Learner as needed; an unset threshold keeps the stored one.
+        let (stored_threshold,): (i32,) = sqlx::query_as(
+            "INSERT INTO learners (id, created_at, encounter_threshold)
+             VALUES ($1, $2, COALESCE($3, $4))
+             ON CONFLICT (id) DO UPDATE
+                 SET encounter_threshold = COALESCE($3, learners.encounter_threshold)
              RETURNING encounter_threshold",
         )
         .bind(&req.learner_id)
         .bind(now)
+        .bind(new_threshold)
+        .bind(DEFAULT_ENCOUNTER_THRESHOLD as i32)
         .fetch_one(&mut *tx)
         .await
         .map_err(internal)?;
-        let threshold = match new_threshold {
-            Some(new) => {
-                sqlx::query("UPDATE learners SET encounter_threshold = $2 WHERE id = $1")
-                    .bind(&req.learner_id)
-                    .bind(new)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(internal)?;
-                new
-            }
-            None => threshold,
-        };
+        let threshold = to_u32(stored_threshold.into())?;
 
         // A lower threshold may now be reached by Tracked Words; a higher one moves nothing back.
         let tracked: Vec<(i64, i64)> = sqlx::query_as(
@@ -266,18 +270,16 @@ impl VocabularyReview for VocabularyReviewService {
         .fetch_all(&mut *tx)
         .await
         .map_err(internal)?;
-        let threshold = threshold_to_u32(threshold)?;
-        let mut promoted = vec![];
+        let mut activated = vec![];
         for (word_id, encounter_count) in tracked {
-            // Deliberate encounters already promoted their Word, so only the count matters here.
-            let next =
-                Stage::Tracked.after_encounters(count_to_u32(encounter_count)?, threshold, false);
+            // A deliberate encounter already made its Word Active, so only the count matters here.
+            let next = Stage::Tracked.after_encounters(to_u32(encounter_count)?, threshold, false);
             if next == Stage::Active {
-                promoted.push(word_id);
+                activated.push(word_id);
             }
         }
         sqlx::query("UPDATE words SET stage = $2 WHERE id = ANY($1)")
-            .bind(&promoted)
+            .bind(&activated)
             .bind(Stage::Active.as_str())
             .execute(&mut *tx)
             .await
@@ -360,7 +362,7 @@ impl VocabularyReviewService {
                     target_language: row.target_language,
                     lemma: row.lemma,
                     stage: stage_to_pb(stage) as i32,
-                    encounter_count: count_to_u32(row.encounter_count)?,
+                    encounter_count: to_u32(row.encounter_count)?,
                     meanings: row.meanings,
                 };
                 Ok((row.id, word))
@@ -386,12 +388,8 @@ fn parse_stage(stage: &str) -> Result<Stage, Status> {
     Stage::parse(stage).ok_or_else(|| internal(format!("unknown stage in database: {stage}")))
 }
 
-fn count_to_u32(count: i64) -> Result<u32, Status> {
-    u32::try_from(count).map_err(internal)
-}
-
-fn threshold_to_u32(threshold: i32) -> Result<u32, Status> {
-    u32::try_from(threshold).map_err(internal)
+fn to_u32(n: i64) -> Result<u32, Status> {
+    u32::try_from(n).map_err(internal)
 }
 
 fn stage_to_pb(stage: Stage) -> pb::Stage {
