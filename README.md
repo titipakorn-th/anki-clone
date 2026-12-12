@@ -12,7 +12,7 @@ A gRPC service (see `GLOSSARY.md` and `docs/adr/`) in a Cargo workspace:
 - `crates/vocab-proto`: `vocab/v1/vocab.proto` and the generated client other services depend on.
 - `crates/vocab-server`: the `tonic` server, Postgres via `sqlx`, migrations in `migrations/`.
 
-Run the server with `DATABASE_URL=postgres://… cargo run -p vocab-server` (listens on `LISTEN_ADDR`, default `0.0.0.0:50051`).
+Run the server with `DATABASE_URL=postgres://… cargo run -p vocab-server` (listens on `LISTEN_ADDR`, default `127.0.0.1:50051`). The service has no authentication: only set `LISTEN_ADDR` to a non-loopback address on an isolated network.
 
 Tests run the real server against a fresh Postgres database per test, so they need a Postgres you can create databases in:
 

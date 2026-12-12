@@ -73,7 +73,8 @@ impl VocabularyReview for VocabularyReviewService {
         .bind(&req.surface_form)
         .bind(&req.sentence)
         .bind(&req.source_service)
-        .bind(&req.request_id)
+        // An empty request id means none, so callers sending "" are not deduplicated together.
+        .bind(req.request_id.as_deref().filter(|id| !id.is_empty()))
         .bind(now)
         .execute(&mut *tx)
         .await

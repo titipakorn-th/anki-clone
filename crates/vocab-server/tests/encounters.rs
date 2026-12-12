@@ -141,6 +141,19 @@ async fn repeated_request_id_is_counted_once(pool: PgPool) {
 }
 
 #[sqlx::test]
+async fn empty_request_id_counts_as_none(pool: PgPool) {
+    let mut app = TestApp::start(pool).await;
+    for _ in 0..2 {
+        let request = RecordEncounterRequest {
+            request_id: Some("".into()),
+            ..encounter("ada", "run")
+        };
+        app.client.record_encounter(request).await.unwrap();
+    }
+    assert_eq!(words(&mut app, list("ada")).await[0].encounter_count, 2);
+}
+
+#[sqlx::test]
 async fn list_words_pages_through_every_word(pool: PgPool) {
     let mut app = TestApp::start(pool).await;
     for lemma in ["a", "b", "c", "d", "e"] {
