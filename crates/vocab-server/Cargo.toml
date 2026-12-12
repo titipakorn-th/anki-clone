@@ -6,6 +6,7 @@ edition = "2021"
 [dependencies]
 vocab-core.workspace = true
 vocab-proto.workspace = true
+prost-types.workspace = true
 tonic.workspace = true
 tokio.workspace = true
 chrono = "0.4"

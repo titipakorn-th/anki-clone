@@ -1,0 +1,3 @@
+[toolchain]
+# fsrs 7 depends on wide 1.7, which needs Rust 1.89.
+channel = "1.95"

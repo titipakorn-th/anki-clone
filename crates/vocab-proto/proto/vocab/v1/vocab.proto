@@ -2,6 +2,8 @@ syntax = "proto3";
 
 package vocab.v1;
 
+import "google/protobuf/timestamp.proto";
+
 // The vocabulary review service. Terms follow GLOSSARY.md.
 service VocabularyReview {
   // Records one Encounter a Learner had with a Word, creating the Learner and Word as needed.
@@ -13,6 +15,11 @@ service VocabularyReview {
   // Changes the given settings, creating the Learner as needed. Lowering the encounter threshold
   // makes Active every Tracked Word that now reaches it; raising it never moves a Word back.
   rpc UpdateSettings(UpdateSettingsRequest) returns (UpdateSettingsResponse);
+  // Lists the Words due for review: reviewed Words that are due, lowest probability of recall
+  // first, then New words, oldest-activated first. Writes nothing.
+  rpc GetDueWords(GetDueWordsRequest) returns (GetDueWordsResponse);
+  // Records a Review of an Active Word and schedules its next one with FSRS.
+  rpc SubmitReview(SubmitReviewRequest) returns (SubmitReviewResponse);
 }
 
 enum Stage {
@@ -22,6 +29,14 @@ enum Stage {
   STAGE_KNOWN = 3;
 }
 
+enum Grade {
+  GRADE_UNSPECIFIED = 0;
+  GRADE_AGAIN = 1;
+  GRADE_HARD = 2;
+  GRADE_GOOD = 3;
+  GRADE_EASY = 4;
+}
+
 message Word {
   string target_language = 1;
   // The normalised lemma (Unicode NFC + case folding).
@@ -29,6 +44,8 @@ message Word {
   Stage stage = 3;
   uint32 encounter_count = 4;
   repeated string meanings = 5;
+  // When the Word is next due for review; unset unless the Word is Active.
+  google.protobuf.Timestamp next_due_at = 6;
 }
 
 message RecordEncounterRequest {
@@ -90,4 +107,37 @@ message UpdateSettingsRequest {
 message UpdateSettingsResponse {
   // The settings after the update.
   Settings settings = 1;
+}
+
+message GetDueWordsRequest {
+  string learner_id = 1;
+  // Empty means every target language.
+  string target_language = 2;
+  // 0 means the default count.
+  uint32 max_count = 3;
+}
+
+message DueWord {
+  Word word = 1;
+  // The sentences of the Word's most recent Encounters, newest first.
+  repeated string recent_sentences = 2;
+}
+
+message GetDueWordsResponse {
+  repeated DueWord words = 1;
+}
+
+message SubmitReviewRequest {
+  string learner_id = 1;
+  string target_language = 2;
+  string lemma = 3;
+  Grade grade = 4;
+  // Required. A repeated request id for the same Learner returns the original result without
+  // rescheduling.
+  string request_id = 5;
+}
+
+message SubmitReviewResponse {
+  // When the reviewed Word is next due.
+  google.protobuf.Timestamp next_due_at = 1;
 }
