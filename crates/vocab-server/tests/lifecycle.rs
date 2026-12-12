@@ -157,6 +157,7 @@ async fn a_deleted_word_disappears_and_comes_back_without_history(pool: PgPool) 
     let set_threshold = UpdateSettingsRequest {
         learner_id: "ada".into(),
         encounter_threshold: Some(2),
+        ..Default::default()
     };
     app.client.update_settings(set_threshold).await.unwrap();
     let with_meaning = RecordEncounterRequest {
@@ -215,6 +216,7 @@ async fn stage_changes_other_than_active_and_known_are_rejected(pool: PgPool) {
     let set_threshold = UpdateSettingsRequest {
         learner_id: "ada".into(),
         encounter_threshold: Some(2),
+        ..Default::default()
     };
     app.client.update_settings(set_threshold).await.unwrap();
     app.encounter(encounter("ada", "chat")).await; // Tracked
