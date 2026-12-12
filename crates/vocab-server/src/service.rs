@@ -865,8 +865,10 @@ fn no_such_word() -> Status {
     Status::not_found("the learner has no such word")
 }
 
+/// Logs the cause and hides it from the caller, so database details never cross the wire.
 fn internal(err: impl std::fmt::Display) -> Status {
-    Status::internal(err.to_string())
+    tracing::error!(error = %err, "internal error");
+    Status::internal("internal error")
 }
 
 fn parse_stage(stage: &str) -> Result<Stage, Status> {

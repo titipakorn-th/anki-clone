@@ -8,4 +8,4 @@ vocab-proto = { path = "crates/vocab-proto" }
 tonic = "0.12"
 prost = "0.13"
 prost-types = "0.13"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal"] }
