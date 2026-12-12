@@ -6,8 +6,8 @@ use chrono::{DateTime, Duration, Utc};
 pub use fsrs::MemoryState;
 use fsrs::FSRS;
 
-// shortcut: fixed default until target retention becomes a learner setting (#5).
-const TARGET_RETENTION: f32 = 0.9;
+/// The longest interval FSRS may schedule, so a very low target retention cannot overflow a date.
+const MAX_INTERVAL_DAYS: f64 = 36_500.0;
 
 static SCHEDULER: LazyLock<FSRS> = LazyLock::new(FSRS::default);
 
@@ -34,11 +34,17 @@ pub struct Schedule {
     pub due_at: DateTime<Utc>,
 }
 
-/// Schedules the next Review of a Word reviewed at `now`. `previous` is `None` for a New word.
-pub fn schedule(previous: Option<Memory>, grade: Grade, now: DateTime<Utc>) -> Schedule {
+/// Schedules the next Review of a Word reviewed at `now`, so that it comes up when its
+/// probability of recall falls to `target_retention`. `previous` is `None` for a New word.
+pub fn schedule(
+    previous: Option<Memory>,
+    grade: Grade,
+    target_retention: f32,
+    now: DateTime<Utc>,
+) -> Schedule {
     let elapsed = previous.map_or(0.0, |m| days_between(m.reviewed_at, now));
     let next = SCHEDULER
-        .next_states_with_elapsed_days(previous.map(|m| m.state), TARGET_RETENTION, elapsed)
+        .next_states_with_elapsed_days(previous.map(|m| m.state), target_retention, elapsed)
         .expect("default FSRS parameters accept any memory state the scheduler produced");
     let item = match grade {
         Grade::Again => next.again,
@@ -51,7 +57,10 @@ pub fn schedule(previous: Option<Memory>, grade: Grade, now: DateTime<Utc>) -> S
             state: item.memory,
             reviewed_at: now,
         },
-        due_at: now + Duration::milliseconds((f64::from(item.interval) * 86_400_000.0) as i64),
+        due_at: now
+            + Duration::milliseconds(
+                (f64::from(item.interval).min(MAX_INTERVAL_DAYS) * 86_400_000.0) as i64,
+            ),
     }
 }
 

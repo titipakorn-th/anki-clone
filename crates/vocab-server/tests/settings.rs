@@ -20,6 +20,7 @@ async fn set_threshold(app: &mut TestApp, learner: &str, threshold: u32) -> Sett
     let request = UpdateSettingsRequest {
         learner_id: learner.into(),
         encounter_threshold: Some(threshold),
+        ..Default::default()
     };
     let response = app
         .client
@@ -184,6 +185,7 @@ async fn update_without_threshold_keeps_it(pool: PgPool) {
     let request = UpdateSettingsRequest {
         learner_id: "ada".into(),
         encounter_threshold: None,
+        ..Default::default()
     };
     let response = app
         .client
@@ -204,6 +206,7 @@ async fn invalid_settings_requests_are_rejected(pool: PgPool) {
         let request = UpdateSettingsRequest {
             learner_id: "ada".into(),
             encounter_threshold: Some(threshold),
+            ..Default::default()
         };
         let status = app.client.update_settings(request).await.unwrap_err();
         assert_eq!(status.code(), Code::InvalidArgument, "{threshold}");

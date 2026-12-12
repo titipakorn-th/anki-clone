@@ -4,9 +4,11 @@ use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use tonic::{Request, Response, Status};
 use vocab_core::{
-    is_valid_encounter_threshold, normalise_lemma,
+    is_valid_daily_new_word_limit, is_valid_encounter_threshold, is_valid_target_retention,
+    new_words_remaining, normalise_lemma,
     review::{self, Grade, Memory, MemoryState},
-    Stage, DEFAULT_ENCOUNTER_THRESHOLD,
+    Stage, DEFAULT_DAILY_NEW_WORD_LIMIT, DEFAULT_ENCOUNTER_THRESHOLD, DEFAULT_TARGET_RETENTION,
+    DEFAULT_TIMEZONE,
 };
 use vocab_proto::v1::{
     self as pb, vocabulary_review_server::VocabularyReview, DueWord, GetDueWordsRequest,
@@ -206,20 +208,9 @@ impl VocabularyReview for VocabularyReviewService {
     ) -> Result<Response<GetSettingsResponse>, Status> {
         let req = request.into_inner();
         require("learner_id", &req.learner_id)?;
-        let threshold: Option<(i32,)> =
-            sqlx::query_as("SELECT encounter_threshold FROM learners WHERE id = $1")
-                .bind(&req.learner_id)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(internal)?;
-        let encounter_threshold = match threshold {
-            Some((threshold,)) => to_u32(threshold.into())?,
-            None => DEFAULT_ENCOUNTER_THRESHOLD,
-        };
+        let settings = self.settings(&self.pool, &req.learner_id).await?;
         Ok(Response::new(GetSettingsResponse {
-            settings: Some(pb::Settings {
-                encounter_threshold,
-            }),
+            settings: Some(settings.to_pb()?),
         }))
     }
 
@@ -245,25 +236,62 @@ impl VocabularyReview for VocabularyReviewService {
                 })
             })
             .transpose()?;
+        if let Some(limit) = req.daily_new_word_limit {
+            if !is_valid_daily_new_word_limit(limit) {
+                return Err(Status::invalid_argument(
+                    "daily_new_word_limit must not be negative",
+                ));
+            }
+        }
+        if let Some(target_retention) = req.target_retention {
+            if !is_valid_target_retention(target_retention) {
+                return Err(Status::invalid_argument(
+                    "target_retention must be strictly between 0 and 1",
+                ));
+            }
+        }
+        if let Some(timezone) = &req.timezone {
+            // Postgres does the local-day arithmetic, so its timezone database is the authority.
+            let (known,): (bool,) =
+                sqlx::query_as("SELECT EXISTS (SELECT 1 FROM pg_timezone_names WHERE name = $1)")
+                    .bind(timezone)
+                    .fetch_one(&self.pool)
+                    .await
+                    .map_err(internal)?;
+            if !known {
+                return Err(Status::invalid_argument(format!(
+                    "timezone {timezone:?} is not a known IANA timezone"
+                )));
+            }
+        }
         let now = self.clock.now();
 
         let mut tx = self.pool.begin().await.map_err(internal)?;
-        // Creates the Learner as needed; an unset threshold keeps the stored one.
-        let (stored_threshold,): (i32,) = sqlx::query_as(
-            "INSERT INTO learners (id, created_at, encounter_threshold)
-             VALUES ($1, $2, COALESCE($3, $4))
-             ON CONFLICT (id) DO UPDATE
-                 SET encounter_threshold = COALESCE($3, learners.encounter_threshold)
-             RETURNING encounter_threshold",
+        sqlx::query("INSERT INTO learners (id, created_at) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+            .bind(&req.learner_id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(internal)?;
+        // An unset setting keeps the stored one.
+        let settings: LearnerSettings = sqlx::query_as(
+            "UPDATE learners
+             SET encounter_threshold = COALESCE($2, encounter_threshold),
+                 daily_new_word_limit = COALESCE($3, daily_new_word_limit),
+                 timezone = COALESCE($4, timezone),
+                 target_retention = COALESCE($5, target_retention)
+             WHERE id = $1
+             RETURNING encounter_threshold, daily_new_word_limit, timezone, target_retention",
         )
         .bind(&req.learner_id)
-        .bind(now)
         .bind(new_threshold)
-        .bind(DEFAULT_ENCOUNTER_THRESHOLD as i32)
+        .bind(req.daily_new_word_limit)
+        .bind(&req.timezone)
+        .bind(req.target_retention)
         .fetch_one(&mut *tx)
         .await
         .map_err(internal)?;
-        let threshold = to_u32(stored_threshold.into())?;
+        let threshold = to_u32(settings.encounter_threshold.into())?;
 
         // A lower threshold may now be reached by Tracked Words; a higher one moves nothing back.
         let tracked: Vec<(i64, i64)> = sqlx::query_as(
@@ -294,9 +322,7 @@ impl VocabularyReview for VocabularyReviewService {
         tx.commit().await.map_err(internal)?;
 
         Ok(Response::new(UpdateSettingsResponse {
-            settings: Some(pb::Settings {
-                encounter_threshold: threshold,
-            }),
+            settings: Some(settings.to_pb()?),
         }))
     }
 
@@ -335,6 +361,26 @@ impl VocabularyReview for VocabularyReviewService {
         let mut ids: Vec<i64> = by_recall.into_iter().map(|(_, id)| id).collect();
         ids.truncate(max_count as usize);
 
+        let settings = self.settings(&self.pool, &req.learner_id).await?;
+        // A New word counts against the limit on its first Review, in the learner's local day.
+        let (first_reviewed_today,): (i64,) = sqlx::query_as(
+            "SELECT count(*) FROM (
+                 SELECT min(reviewed_at) AS first_reviewed_at FROM reviews
+                 WHERE learner_id = $1 GROUP BY word_id
+             ) first_reviews
+             WHERE first_reviewed_at >= date_trunc('day', $2 AT TIME ZONE $3) AT TIME ZONE $3",
+        )
+        .bind(&req.learner_id)
+        .bind(now)
+        .bind(&settings.timezone)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(internal)?;
+        let new_word_count = (max_count - ids.len() as i64).min(new_words_remaining(
+            settings.daily_new_word_limit,
+            first_reviewed_today,
+        ));
+
         let new_words: Vec<(i64,)> = sqlx::query_as(
             "SELECT id FROM words
              WHERE learner_id = $1 AND ($2::text IS NULL OR target_language = $2)
@@ -345,7 +391,7 @@ impl VocabularyReview for VocabularyReviewService {
         .bind(&req.learner_id)
         .bind(target_language)
         .bind(Stage::Active.as_str())
-        .bind(max_count - ids.len() as i64)
+        .bind(new_word_count)
         .fetch_all(&self.pool)
         .await
         .map_err(internal)?;
@@ -443,7 +489,8 @@ impl VocabularyReview for VocabularyReviewService {
             )));
         }
 
-        let next = review::schedule(word.memory(), grade, now);
+        let settings = self.settings(&mut *tx, &req.learner_id).await?;
+        let next = review::schedule(word.memory(), grade, settings.target_retention as f32, now);
         let state = next.memory.state;
         let inserted = sqlx::query(
             "INSERT INTO reviews (learner_id, word_id, grade, request_id, reviewed_at,
@@ -489,6 +536,26 @@ impl VocabularyReview for VocabularyReviewService {
         tx.commit().await.map_err(internal)?;
 
         Ok(reviewed(next.due_at))
+    }
+}
+
+/// A Learner's settings as stored.
+#[derive(sqlx::FromRow)]
+struct LearnerSettings {
+    encounter_threshold: i32,
+    daily_new_word_limit: i32,
+    timezone: String,
+    target_retention: f64,
+}
+
+impl LearnerSettings {
+    fn to_pb(&self) -> Result<pb::Settings, Status> {
+        Ok(pb::Settings {
+            encounter_threshold: to_u32(self.encounter_threshold.into())?,
+            daily_new_word_limit: self.daily_new_word_limit,
+            timezone: self.timezone.clone(),
+            target_retention: self.target_retention,
+        })
     }
 }
 
@@ -563,6 +630,28 @@ impl WordMemoryRow {
 }
 
 impl VocabularyReviewService {
+    /// A Learner's settings; an unknown Learner has the defaults. Never writes.
+    async fn settings(
+        &self,
+        executor: impl sqlx::PgExecutor<'_>,
+        learner_id: &str,
+    ) -> Result<LearnerSettings, Status> {
+        let settings: Option<LearnerSettings> = sqlx::query_as(
+            "SELECT encounter_threshold, daily_new_word_limit, timezone, target_retention
+             FROM learners WHERE id = $1",
+        )
+        .bind(learner_id)
+        .fetch_optional(executor)
+        .await
+        .map_err(internal)?;
+        Ok(settings.unwrap_or_else(|| LearnerSettings {
+            encounter_threshold: DEFAULT_ENCOUNTER_THRESHOLD as i32,
+            daily_new_word_limit: DEFAULT_DAILY_NEW_WORD_LIMIT,
+            timezone: DEFAULT_TIMEZONE.into(),
+            target_retention: DEFAULT_TARGET_RETENTION,
+        }))
+    }
+
     async fn word(&self, learner_id: &str, word_id: i64) -> Result<Option<pb::Word>, Status> {
         let words = self
             .list(WordQuery {

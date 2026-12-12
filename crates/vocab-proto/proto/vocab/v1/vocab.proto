@@ -16,7 +16,9 @@ service VocabularyReview {
   // makes Active every Tracked Word that now reaches it; raising it never moves a Word back.
   rpc UpdateSettings(UpdateSettingsRequest) returns (UpdateSettingsResponse);
   // Lists the Words due for review: reviewed Words that are due, lowest probability of recall
-  // first, then New words, oldest-activated first. Writes nothing.
+  // first, then New words, oldest-activated first, up to what remains of today's daily new-word
+  // limit. A New word counts against the limit when first reviewed, not when listed, so this
+  // writes nothing.
   rpc GetDueWords(GetDueWordsRequest) returns (GetDueWordsResponse);
   // Records a Review of an Active Word and schedules its next one with FSRS.
   rpc SubmitReview(SubmitReviewRequest) returns (SubmitReviewResponse);
@@ -88,6 +90,13 @@ message ListWordsResponse {
 message Settings {
   // Encounters a Word needs before it becomes Active. At least 1; default 1.
   uint32 encounter_threshold = 1;
+  // The most New words first reviewed in one day of the timezone. At least 0; default 20.
+  int32 daily_new_word_limit = 2;
+  // The IANA name of the Learner's timezone, whose midnight starts a new day. Default "UTC".
+  string timezone = 3;
+  // The probability of recall at which a Word next comes up for review. Strictly between 0 and
+  // 1; default 0.9. Higher means sooner and more frequent reviews.
+  double target_retention = 4;
 }
 
 message GetSettingsRequest {
@@ -102,6 +111,12 @@ message UpdateSettingsRequest {
   string learner_id = 1;
   // Unset leaves the encounter threshold unchanged. Must be at least 1.
   optional uint32 encounter_threshold = 2;
+  // Unset leaves the daily new-word limit unchanged. Must not be negative.
+  optional int32 daily_new_word_limit = 3;
+  // Unset leaves the timezone unchanged. Must be a known IANA name, such as "Asia/Tokyo".
+  optional string timezone = 4;
+  // Unset leaves the target retention unchanged. Must be strictly between 0 and 1.
+  optional double target_retention = 5;
 }
 
 message UpdateSettingsResponse {
