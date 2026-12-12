@@ -6,6 +6,7 @@ use sqlx::PgPool;
 use tonic::Code;
 use vocab_proto::v1::{
     GetDueWordsRequest, Grade, ListWordsRequest, RecordEncounterRequest, SubmitReviewRequest,
+    UpdateSettingsRequest,
 };
 use vocab_server::Clock;
 
@@ -34,6 +35,14 @@ impl TestApp {
             .unwrap();
     }
 
+    async fn set_threshold(&mut self, learner: &str, threshold: u32) {
+        let request = UpdateSettingsRequest {
+            learner_id: learner.into(),
+            encounter_threshold: Some(threshold),
+        };
+        self.client.update_settings(request).await.unwrap();
+    }
+
     async fn due_lemmas(&mut self, request: GetDueWordsRequest) -> Vec<String> {
         let words = self
             .client
@@ -46,7 +55,7 @@ impl TestApp {
     }
 
     /// Reviews a Word and returns how long until it is next due.
-    async fn review(&mut self, request: SubmitReviewRequest) -> Duration {
+    async fn submit(&mut self, request: SubmitReviewRequest) -> Duration {
         let due_at = self
             .client
             .submit_review(request)
@@ -127,7 +136,7 @@ async fn after_good_a_word_is_not_due_until_its_scheduled_date(pool: PgPool) {
     let mut app = TestApp::start(pool).await;
     app.encounter("ada", "pain").await;
 
-    let interval = app.review(review("ada", "pain", Grade::Good, "r1")).await;
+    let interval = app.submit(review("ada", "pain", Grade::Good, "r1")).await;
     assert!(interval > Duration::zero());
     assert!(app.due_lemmas(due("ada")).await.is_empty());
     assert_eq!(
@@ -146,8 +155,8 @@ async fn again_schedules_sooner_than_easy(pool: PgPool) {
     let mut app = TestApp::start(pool).await;
     app.encounter("ada", "pain").await;
     app.encounter("ada", "vin").await;
-    let again = app.review(review("ada", "pain", Grade::Again, "r1")).await;
-    let easy = app.review(review("ada", "vin", Grade::Easy, "r2")).await;
+    let again = app.submit(review("ada", "pain", Grade::Again, "r1")).await;
+    let easy = app.submit(review("ada", "vin", Grade::Easy, "r2")).await;
     assert!(
         again < easy,
         "again {again} should be sooner than easy {easy}"
@@ -161,8 +170,8 @@ async fn reviewed_words_come_first_most_overdue_first(pool: PgPool) {
         app.encounter("ada", lemma).await;
     }
     // "chien" gets the shorter interval, so by the time both are due it is the more overdue.
-    let short = app.review(review("ada", "chien", Grade::Hard, "r1")).await;
-    let long = app.review(review("ada", "vin", Grade::Easy, "r2")).await;
+    let short = app.submit(review("ada", "chien", Grade::Hard, "r1")).await;
+    let long = app.submit(review("ada", "vin", Grade::Easy, "r2")).await;
     assert!(short < long);
     app.clock.advance(long);
 
@@ -196,7 +205,7 @@ async fn max_count_caps_and_target_language_filters(pool: PgPool) {
     assert_eq!(app.due_lemmas(english).await, ["bread"]);
 
     // The cap also counts reviewed words: one reviewed and due fills a cap of one.
-    let interval = app.review(review("ada", "pain", Grade::Again, "r1")).await;
+    let interval = app.submit(review("ada", "pain", Grade::Again, "r1")).await;
     app.clock.advance(interval);
     let one = GetDueWordsRequest {
         max_count: 1,
@@ -211,7 +220,7 @@ async fn getting_due_words_twice_changes_nothing(pool: PgPool) {
     for lemma in ["chat", "pain"] {
         app.encounter("ada", lemma).await;
     }
-    let interval = app.review(review("ada", "pain", Grade::Again, "r1")).await;
+    let interval = app.submit(review("ada", "pain", Grade::Again, "r1")).await;
     app.clock.advance(interval);
 
     let first = app
@@ -240,11 +249,11 @@ async fn due_words_for_unknown_learner_is_empty(pool: PgPool) {
 async fn repeated_review_request_id_moves_the_schedule_once(pool: PgPool) {
     let mut app = TestApp::start(pool).await;
     app.encounter("ada", "pain").await;
-    let first = app.review(review("ada", "pain", Grade::Good, "r1")).await;
+    let first = app.submit(review("ada", "pain", Grade::Good, "r1")).await;
     let due_at = app.next_due_at("ada", "pain").await;
 
     app.clock.advance(first);
-    let retry = app.review(review("ada", "pain", Grade::Easy, "r1")).await;
+    let retry = app.submit(review("ada", "pain", Grade::Easy, "r1")).await;
     assert_eq!(app.clock.now() + retry, due_at);
     assert_eq!(app.next_due_at("ada", "pain").await, due_at);
     assert_eq!(app.due_lemmas(due("ada")).await, ["pain"]);
@@ -254,7 +263,7 @@ async fn repeated_review_request_id_moves_the_schedule_once(pool: PgPool) {
 async fn an_encounter_does_not_change_the_next_due_date(pool: PgPool) {
     let mut app = TestApp::start(pool).await;
     app.encounter("ada", "pain").await;
-    app.review(review("ada", "pain", Grade::Good, "r1")).await;
+    app.submit(review("ada", "pain", Grade::Good, "r1")).await;
     let due_at = app.next_due_at("ada", "pain").await;
 
     app.clock.advance(Duration::hours(1));
@@ -303,6 +312,48 @@ async fn invalid_reviews_are_rejected(pool: PgPool) {
 
     // None of the rejected reviews touched the schedule: the word is still New.
     assert_eq!(app.due_lemmas(due("ada")).await, ["pain"]);
-    app.review(review("ada", "pain", Grade::Good, "r1")).await;
+    app.submit(review("ada", "pain", Grade::Good, "r1")).await;
+    assert!(app.due_lemmas(due("ada")).await.is_empty());
+}
+
+#[sqlx::test]
+async fn new_words_come_oldest_activated_first(pool: PgPool) {
+    let mut app = TestApp::start(pool).await;
+    app.set_threshold("ada", 2).await;
+    app.encounter("ada", "chat").await; // created first, still Tracked
+    app.clock.advance(Duration::minutes(1));
+    app.encounter("ada", "pain").await;
+    app.encounter("ada", "pain").await; // reaches the threshold: Active now
+    assert_eq!(app.due_lemmas(due("ada")).await, ["pain"]);
+
+    app.clock.advance(Duration::minutes(1));
+    app.encounter("ada", "chat").await; // Active a minute after "pain"
+    assert_eq!(app.due_lemmas(due("ada")).await, ["pain", "chat"]);
+    assert_eq!(app.next_due_at("ada", "chat").await, app.clock.now());
+
+    app.clock.advance(Duration::minutes(1));
+    app.encounter("ada", "vin").await;
+    app.set_threshold("ada", 1).await; // lowering the threshold activates "vin" now
+    assert_eq!(app.due_lemmas(due("ada")).await, ["pain", "chat", "vin"]);
+    assert_eq!(app.next_due_at("ada", "vin").await, app.clock.now());
+}
+
+#[sqlx::test]
+async fn reviewing_a_tracked_word_is_rejected(pool: PgPool) {
+    let mut app = TestApp::start(pool).await;
+    app.set_threshold("ada", 2).await;
+    app.encounter("ada", "pain").await;
+    assert!(app.due_lemmas(due("ada")).await.is_empty());
+
+    let status = app
+        .client
+        .submit_review(review("ada", "pain", Grade::Good, "r1"))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::FailedPrecondition);
+
+    // The rejected request id was not used up: once Active, the same id schedules the Word.
+    app.encounter("ada", "pain").await;
+    app.submit(review("ada", "pain", Grade::Good, "r1")).await;
     assert!(app.due_lemmas(due("ada")).await.is_empty());
 }

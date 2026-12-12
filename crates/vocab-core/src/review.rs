@@ -7,7 +7,7 @@ pub use fsrs::MemoryState;
 use fsrs::FSRS;
 
 // shortcut: fixed default until target retention becomes a learner setting (#5).
-pub const TARGET_RETENTION: f32 = 0.9;
+const TARGET_RETENTION: f32 = 0.9;
 
 static SCHEDULER: LazyLock<FSRS> = LazyLock::new(FSRS::default);
 
