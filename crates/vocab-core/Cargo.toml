@@ -5,4 +5,6 @@ edition = "2021"
 
 [dependencies]
 caseless = "0.2"
+chrono = "0.4"
+fsrs = "7"
 unicode-normalization = "0.1"

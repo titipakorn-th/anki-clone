@@ -1,20 +1,25 @@
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
+use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use tonic::{Request, Response, Status};
 use vocab_core::{
-    is_valid_encounter_threshold, normalise_lemma, Stage, DEFAULT_ENCOUNTER_THRESHOLD,
+    is_valid_encounter_threshold, normalise_lemma,
+    review::{self, Grade, Memory, MemoryState},
+    Stage, DEFAULT_ENCOUNTER_THRESHOLD,
 };
 use vocab_proto::v1::{
-    self as pb, vocabulary_review_server::VocabularyReview, GetSettingsRequest,
-    GetSettingsResponse, ListWordsRequest, ListWordsResponse, RecordEncounterRequest,
-    RecordEncounterResponse, UpdateSettingsRequest, UpdateSettingsResponse,
+    self as pb, vocabulary_review_server::VocabularyReview, DueWord, GetDueWordsRequest,
+    GetDueWordsResponse, GetSettingsRequest, GetSettingsResponse, ListWordsRequest,
+    ListWordsResponse, RecordEncounterRequest, RecordEncounterResponse, SubmitReviewRequest,
+    SubmitReviewResponse, UpdateSettingsRequest, UpdateSettingsResponse,
 };
 
 use crate::Clock;
 
 const DEFAULT_PAGE_SIZE: i64 = 50;
 const MAX_PAGE_SIZE: i64 = 500;
+const RECENT_SENTENCES: i64 = 3;
 
 pub struct VocabularyReviewService {
     pool: PgPool,
@@ -135,9 +140,10 @@ impl VocabularyReview for VocabularyReviewService {
                 req.deliberate,
             );
             if next != stage {
-                sqlx::query("UPDATE words SET stage = $2 WHERE id = $1")
+                sqlx::query("UPDATE words SET stage = $2, activated_at = $3 WHERE id = $1")
                     .bind(word_id)
                     .bind(next.as_str())
+                    .bind(now)
                     .execute(&mut *tx)
                     .await
                     .map_err(internal)?;
@@ -278,9 +284,10 @@ impl VocabularyReview for VocabularyReviewService {
                 activated.push(word_id);
             }
         }
-        sqlx::query("UPDATE words SET stage = $2 WHERE id = ANY($1)")
+        sqlx::query("UPDATE words SET stage = $2, activated_at = $3 WHERE id = ANY($1)")
             .bind(&activated)
             .bind(Stage::Active.as_str())
+            .bind(now)
             .execute(&mut *tx)
             .await
             .map_err(internal)?;
@@ -292,6 +299,197 @@ impl VocabularyReview for VocabularyReviewService {
             }),
         }))
     }
+
+    async fn get_due_words(
+        &self,
+        request: Request<GetDueWordsRequest>,
+    ) -> Result<Response<GetDueWordsResponse>, Status> {
+        let req = request.into_inner();
+        require("learner_id", &req.learner_id)?;
+        let max_count = match req.max_count {
+            0 => DEFAULT_PAGE_SIZE,
+            n => i64::from(n).min(MAX_PAGE_SIZE),
+        };
+        let target_language = Some(req.target_language.as_str()).filter(|t| !t.is_empty());
+        let now = self.clock.now();
+
+        let due_reviewed: Vec<MemoryRow> = sqlx::query_as(
+            "SELECT id, stability, difficulty, stability_fast, last_reviewed_at
+             FROM words
+             WHERE learner_id = $1 AND ($2::text IS NULL OR target_language = $2)
+               AND stage = $3 AND due_at <= $4
+             ORDER BY id",
+        )
+        .bind(&req.learner_id)
+        .bind(target_language)
+        .bind(Stage::Active.as_str())
+        .bind(now)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(internal)?;
+        let mut by_recall: Vec<(f32, i64)> = due_reviewed
+            .into_iter()
+            .map(|row| (review::retrievability(row.memory(), now), row.id))
+            .collect();
+        by_recall.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut ids: Vec<i64> = by_recall.into_iter().map(|(_, id)| id).collect();
+        ids.truncate(max_count as usize);
+
+        let new_words: Vec<(i64,)> = sqlx::query_as(
+            "SELECT id FROM words
+             WHERE learner_id = $1 AND ($2::text IS NULL OR target_language = $2)
+               AND stage = $3 AND due_at IS NULL
+             ORDER BY activated_at, id
+             LIMIT $4",
+        )
+        .bind(&req.learner_id)
+        .bind(target_language)
+        .bind(Stage::Active.as_str())
+        .bind(max_count - ids.len() as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(internal)?;
+        ids.extend(new_words.into_iter().map(|(id,)| id));
+
+        let mut words: HashMap<i64, pb::Word> = self
+            .list(WordQuery {
+                learner_id: &req.learner_id,
+                word_ids: Some(&ids),
+                limit: ids.len() as i64,
+                ..Default::default()
+            })
+            .await?
+            .into_iter()
+            .collect();
+        let sentences: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT word_id, sentence FROM (
+                 SELECT word_id, sentence,
+                        row_number() OVER (PARTITION BY word_id ORDER BY id DESC) AS recency
+                 FROM encounters
+                 WHERE word_id = ANY($1) AND sentence IS NOT NULL
+             ) recent
+             WHERE recency <= $2
+             ORDER BY word_id, recency",
+        )
+        .bind(&ids)
+        .bind(RECENT_SENTENCES)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(internal)?;
+
+        let words = ids
+            .iter()
+            // A Word deleted between the queries drops out of the list.
+            .filter_map(|id| {
+                let word = words.remove(id)?;
+                let recent_sentences = sentences
+                    .iter()
+                    .filter(|(word_id, _)| word_id == id)
+                    .map(|(_, sentence)| sentence.clone())
+                    .collect();
+                Some(DueWord {
+                    word: Some(word),
+                    recent_sentences,
+                })
+            })
+            .collect();
+        Ok(Response::new(GetDueWordsResponse { words }))
+    }
+
+    async fn submit_review(
+        &self,
+        request: Request<SubmitReviewRequest>,
+    ) -> Result<Response<SubmitReviewResponse>, Status> {
+        let req = request.into_inner();
+        require("learner_id", &req.learner_id)?;
+        require("target_language", &req.target_language)?;
+        require("lemma", &req.lemma)?;
+        require("request_id", &req.request_id)?;
+        let grade = match pb::Grade::try_from(req.grade) {
+            Ok(pb::Grade::Again) => Grade::Again,
+            Ok(pb::Grade::Hard) => Grade::Hard,
+            Ok(pb::Grade::Good) => Grade::Good,
+            Ok(pb::Grade::Easy) => Grade::Easy,
+            Ok(pb::Grade::Unspecified) | Err(_) => {
+                return Err(Status::invalid_argument("grade is not valid"))
+            }
+        };
+        let now = self.clock.now();
+
+        let mut tx = self.pool.begin().await.map_err(internal)?;
+        // Locking the Word serialises Reviews of it, so each one builds on the last.
+        let word: Option<WordMemoryRow> = sqlx::query_as(
+            "SELECT id, stage, stability, difficulty, stability_fast, last_reviewed_at
+             FROM words WHERE learner_id = $1 AND target_language = $2 AND lemma = $3
+             FOR UPDATE",
+        )
+        .bind(&req.learner_id)
+        .bind(&req.target_language)
+        .bind(normalise_lemma(&req.lemma))
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(internal)?;
+
+        if let Some(due_at) = original_review(&mut *tx, &req).await? {
+            return Ok(reviewed(due_at));
+        }
+        let Some(word) = word else {
+            return Err(Status::not_found("the learner has no such word"));
+        };
+        if parse_stage(&word.stage)? != Stage::Active {
+            return Err(Status::failed_precondition(format!(
+                "only Active words can be reviewed; this word is {}",
+                word.stage
+            )));
+        }
+
+        let next = review::schedule(word.memory(), grade, now);
+        let state = next.memory.state;
+        let inserted = sqlx::query(
+            "INSERT INTO reviews (learner_id, word_id, grade, request_id, reviewed_at,
+                                  stability, difficulty, stability_fast, due_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+             ON CONFLICT (learner_id, request_id) DO NOTHING",
+        )
+        .bind(&req.learner_id)
+        .bind(word.id)
+        .bind(grade_name(grade))
+        .bind(&req.request_id)
+        .bind(now)
+        .bind(state.stability)
+        .bind(state.difficulty)
+        .bind(state.stability_fast)
+        .bind(next.due_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?
+        .rows_affected();
+        if inserted == 0 {
+            // The same request id committed concurrently: report its result instead.
+            tx.rollback().await.map_err(internal)?;
+            let due_at = original_review(&self.pool, &req)
+                .await?
+                .ok_or_else(|| Status::aborted("conflicting review, retry"))?;
+            return Ok(reviewed(due_at));
+        }
+        sqlx::query(
+            "UPDATE words SET stability = $2, difficulty = $3, stability_fast = $4,
+                              last_reviewed_at = $5, due_at = $6
+             WHERE id = $1",
+        )
+        .bind(word.id)
+        .bind(state.stability)
+        .bind(state.difficulty)
+        .bind(state.stability_fast)
+        .bind(now)
+        .bind(next.due_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
+
+        Ok(reviewed(next.due_at))
+    }
 }
 
 /// Which of a learner's Words to read, in id order.
@@ -300,7 +498,7 @@ struct WordQuery<'a> {
     learner_id: &'a str,
     target_language: Option<&'a str>,
     stage: Option<Stage>,
-    word_id: Option<i64>,
+    word_ids: Option<&'a [i64]>,
     /// Keyset paging: only Words with a larger id.
     after_id: i64,
     limit: i64,
@@ -314,6 +512,54 @@ struct WordRow {
     stage: String,
     encounter_count: i64,
     meanings: Vec<String>,
+    next_due_at: Option<DateTime<Utc>>,
+}
+
+/// A reviewed Word's FSRS memory as stored on the Word.
+#[derive(sqlx::FromRow)]
+struct MemoryRow {
+    id: i64,
+    stability: f32,
+    difficulty: f32,
+    stability_fast: f32,
+    last_reviewed_at: DateTime<Utc>,
+}
+
+impl MemoryRow {
+    fn memory(&self) -> Memory {
+        Memory {
+            state: MemoryState {
+                stability: self.stability,
+                difficulty: self.difficulty,
+                stability_fast: self.stability_fast,
+            },
+            reviewed_at: self.last_reviewed_at,
+        }
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct WordMemoryRow {
+    id: i64,
+    stage: String,
+    stability: Option<f32>,
+    difficulty: Option<f32>,
+    stability_fast: Option<f32>,
+    last_reviewed_at: Option<DateTime<Utc>>,
+}
+
+impl WordMemoryRow {
+    /// `None` for a New word.
+    fn memory(&self) -> Option<Memory> {
+        Some(Memory {
+            state: MemoryState {
+                stability: self.stability?,
+                difficulty: self.difficulty?,
+                stability_fast: self.stability_fast?,
+            },
+            reviewed_at: self.last_reviewed_at?,
+        })
+    }
 }
 
 impl VocabularyReviewService {
@@ -321,7 +567,7 @@ impl VocabularyReviewService {
         let words = self
             .list(WordQuery {
                 learner_id,
-                word_id: Some(word_id),
+                word_ids: Some(&[word_id]),
                 limit: 1,
                 ..Default::default()
             })
@@ -335,12 +581,14 @@ impl VocabularyReviewService {
             "SELECT w.id, w.target_language, w.lemma, w.stage,
                     (SELECT count(*) FROM encounters e WHERE e.word_id = w.id) AS encounter_count,
                     ARRAY(SELECT m.meaning FROM meanings m WHERE m.word_id = w.id ORDER BY m.id)
-                        AS meanings
+                        AS meanings,
+                    CASE WHEN w.stage = $7 THEN COALESCE(w.due_at, w.activated_at) END
+                        AS next_due_at
              FROM words w
              WHERE w.learner_id = $1
                AND ($2::text IS NULL OR w.target_language = $2)
                AND ($3::text IS NULL OR w.stage = $3)
-               AND ($4::bigint IS NULL OR w.id = $4)
+               AND ($4::bigint[] IS NULL OR w.id = ANY($4))
                AND w.id > $5
              ORDER BY w.id
              LIMIT $6",
@@ -348,9 +596,10 @@ impl VocabularyReviewService {
         .bind(query.learner_id)
         .bind(query.target_language)
         .bind(query.stage.map(Stage::as_str))
-        .bind(query.word_id)
+        .bind(query.word_ids)
         .bind(query.after_id)
         .bind(query.limit)
+        .bind(Stage::Active.as_str())
         .fetch_all(&self.pool)
         .await
         .map_err(internal)?;
@@ -364,6 +613,7 @@ impl VocabularyReviewService {
                     stage: stage_to_pb(stage) as i32,
                     encounter_count: to_u32(row.encounter_count)?,
                     meanings: row.meanings,
+                    next_due_at: row.next_due_at.map(timestamp),
                 };
                 Ok((row.id, word))
             })
@@ -390,6 +640,43 @@ fn parse_stage(stage: &str) -> Result<Stage, Status> {
 
 fn to_u32(n: i64) -> Result<u32, Status> {
     u32::try_from(n).map_err(internal)
+}
+
+/// The next due date of the Review already submitted with this request id, if any.
+async fn original_review(
+    executor: impl sqlx::PgExecutor<'_>,
+    req: &SubmitReviewRequest,
+) -> Result<Option<DateTime<Utc>>, Status> {
+    let row: Option<(DateTime<Utc>,)> =
+        sqlx::query_as("SELECT due_at FROM reviews WHERE learner_id = $1 AND request_id = $2")
+            .bind(&req.learner_id)
+            .bind(&req.request_id)
+            .fetch_optional(executor)
+            .await
+            .map_err(internal)?;
+    Ok(row.map(|(due_at,)| due_at))
+}
+
+fn reviewed(next_due_at: DateTime<Utc>) -> Response<SubmitReviewResponse> {
+    Response::new(SubmitReviewResponse {
+        next_due_at: Some(timestamp(next_due_at)),
+    })
+}
+
+fn timestamp(at: DateTime<Utc>) -> prost_types::Timestamp {
+    prost_types::Timestamp {
+        seconds: at.timestamp(),
+        nanos: at.timestamp_subsec_nanos() as i32,
+    }
+}
+
+fn grade_name(grade: Grade) -> &'static str {
+    match grade {
+        Grade::Again => "again",
+        Grade::Hard => "hard",
+        Grade::Good => "good",
+        Grade::Easy => "easy",
+    }
 }
 
 fn stage_to_pb(stage: Stage) -> pb::Stage {

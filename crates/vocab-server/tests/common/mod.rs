@@ -16,7 +16,7 @@ use vocab_server::{ManualClock, VocabularyReviewService};
 
 pub struct TestApp {
     pub client: VocabularyReviewClient<Channel>,
-    #[allow(dead_code)] // no #2 behaviour depends on time; later tickets' tests drive it
+    #[allow(dead_code)] // only tests that depend on time read it
     pub clock: ManualClock,
 }
 
