@@ -39,7 +39,7 @@ message RecordEncounterRequest {
 }
 
 message RecordEncounterResponse {
-  // The Word after the Encounter. Unset only if a duplicate request names a Word since deleted.
+  // The Word the Encounter landed on. For a repeated request id, the Word of the original Encounter.
   Word word = 1;
 }
 

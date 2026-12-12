@@ -24,10 +24,6 @@ impl ManualClock {
         Self(Arc::new(Mutex::new(now)))
     }
 
-    pub fn set(&self, now: DateTime<Utc>) {
-        *self.0.lock().unwrap() = now;
-    }
-
     pub fn advance(&self, by: Duration) {
         *self.0.lock().unwrap() += by;
     }

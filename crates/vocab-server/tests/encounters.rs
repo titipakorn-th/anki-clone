@@ -132,6 +132,20 @@ async fn repeated_request_id_is_counted_once(pool: PgPool) {
     assert_eq!(word.meanings, ["to run"]);
     assert_eq!(words(&mut app, list("ada")).await[0].encounter_count, 1);
 
+    // A retry is matched by request id alone, so it reports the original Word.
+    let other_lemma = RecordEncounterRequest {
+        request_id: Some("req-1".into()),
+        ..encounter("ada", "walk")
+    };
+    let response = app
+        .client
+        .record_encounter(other_lemma)
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(response.word.unwrap().lemma, "run");
+    assert_eq!(lemmas(&words(&mut app, list("ada")).await), ["run"]);
+
     let other = RecordEncounterRequest {
         request_id: Some("req-2".into()),
         ..encounter("ada", "run")

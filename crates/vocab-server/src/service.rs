@@ -57,7 +57,7 @@ impl VocabularyReview for VocabularyReviewService {
         .bind(&req.learner_id)
         .bind(&req.target_language)
         .bind(&lemma)
-        .bind(stage_to_db(Stage::on_first_encounter()))
+        .bind(Stage::on_first_encounter().as_str())
         .bind(now)
         .fetch_one(&mut *tx)
         .await
@@ -81,29 +81,37 @@ impl VocabularyReview for VocabularyReviewService {
         .map_err(internal)?
         .rows_affected();
 
-        if inserted == 0 {
-            // A repeated request id: undo everything and report the Word as it stands.
+        let word_id = if inserted == 0 {
+            // A repeated request id: undo everything and report the original Encounter's Word.
             tx.rollback().await.map_err(internal)?;
-            let word = self
-                .word(&req.learner_id, &req.target_language, &lemma)
-                .await?;
-            return Ok(Response::new(RecordEncounterResponse { word }));
-        }
+            let original: Option<(i64,)> = sqlx::query_as(
+                "SELECT word_id FROM encounters WHERE learner_id = $1 AND request_id = $2",
+            )
+            .bind(&req.learner_id)
+            .bind(&req.request_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(internal)?;
+            match original {
+                Some((original_word_id,)) => original_word_id,
+                // The original Word was deleted between the two statements.
+                None => return Ok(Response::new(RecordEncounterResponse { word: None })),
+            }
+        } else {
+            sqlx::query(
+                "INSERT INTO meanings (word_id, meaning) SELECT $1, unnest($2::text[])
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(word_id)
+            .bind(&req.meanings)
+            .execute(&mut *tx)
+            .await
+            .map_err(internal)?;
+            tx.commit().await.map_err(internal)?;
+            word_id
+        };
 
-        sqlx::query(
-            "INSERT INTO meanings (word_id, meaning) SELECT $1, unnest($2::text[])
-             ON CONFLICT DO NOTHING",
-        )
-        .bind(word_id)
-        .bind(&req.meanings)
-        .execute(&mut *tx)
-        .await
-        .map_err(internal)?;
-        tx.commit().await.map_err(internal)?;
-
-        let word = self
-            .word(&req.learner_id, &req.target_language, &lemma)
-            .await?;
+        let word = self.word(&req.learner_id, word_id).await?;
         Ok(Response::new(RecordEncounterResponse { word }))
     }
 
@@ -126,18 +134,17 @@ impl VocabularyReview for VocabularyReviewService {
         let stage = pb::Stage::try_from(req.stage)
             .map(stage_from_pb)
             .map_err(|_| Status::invalid_argument("stage is not valid"))?;
-        let target_language = Some(req.target_language.as_str()).filter(|t| !t.is_empty());
 
-        // One extra row tells us whether another page exists.
         let mut rows = self
-            .list(
-                &req.learner_id,
-                target_language,
+            .list(WordQuery {
+                learner_id: &req.learner_id,
+                target_language: Some(req.target_language.as_str()).filter(|t| !t.is_empty()),
                 stage,
-                None,
                 after_id,
-                page_size + 1,
-            )
+                // One extra row tells us whether another page exists.
+                limit: page_size + 1,
+                ..Default::default()
+            })
             .await?;
         let next_page_token = if rows.len() as i64 > page_size {
             rows.truncate(page_size as usize);
@@ -153,64 +160,79 @@ impl VocabularyReview for VocabularyReviewService {
     }
 }
 
-type Row = (i64, String, String, String, i64, Vec<String>);
+/// Which of a learner's Words to read, in id order.
+#[derive(Default)]
+struct WordQuery<'a> {
+    learner_id: &'a str,
+    target_language: Option<&'a str>,
+    stage: Option<Stage>,
+    word_id: Option<i64>,
+    /// Keyset paging: only Words with a larger id.
+    after_id: i64,
+    limit: i64,
+}
+
+#[derive(sqlx::FromRow)]
+struct WordRow {
+    id: i64,
+    target_language: String,
+    lemma: String,
+    stage: String,
+    encounter_count: i64,
+    meanings: Vec<String>,
+}
 
 impl VocabularyReviewService {
-    async fn word(
-        &self,
-        learner_id: &str,
-        target_language: &str,
-        lemma: &str,
-    ) -> Result<Option<pb::Word>, Status> {
-        let word = self
-            .list(learner_id, Some(target_language), None, Some(lemma), 0, 1)
+    async fn word(&self, learner_id: &str, word_id: i64) -> Result<Option<pb::Word>, Status> {
+        let words = self
+            .list(WordQuery {
+                learner_id,
+                word_id: Some(word_id),
+                limit: 1,
+                ..Default::default()
+            })
             .await?;
-        Ok(word.into_iter().next().map(|(_, word)| word))
+        Ok(words.into_iter().next().map(|(_, word)| word))
     }
 
-    /// Reads a learner's Words in id order, paired with their ids. Never writes.
-    async fn list(
-        &self,
-        learner_id: &str,
-        target_language: Option<&str>,
-        stage: Option<Stage>,
-        lemma: Option<&str>,
-        after_id: i64,
-        limit: i64,
-    ) -> Result<Vec<(i64, pb::Word)>, Status> {
-        let rows: Vec<Row> = sqlx::query_as(
+    /// Reads Words paired with their ids. Never writes.
+    async fn list(&self, query: WordQuery<'_>) -> Result<Vec<(i64, pb::Word)>, Status> {
+        let rows: Vec<WordRow> = sqlx::query_as(
             "SELECT w.id, w.target_language, w.lemma, w.stage,
-                    (SELECT count(*) FROM encounters e WHERE e.word_id = w.id),
+                    (SELECT count(*) FROM encounters e WHERE e.word_id = w.id) AS encounter_count,
                     ARRAY(SELECT m.meaning FROM meanings m WHERE m.word_id = w.id ORDER BY m.id)
+                        AS meanings
              FROM words w
              WHERE w.learner_id = $1
                AND ($2::text IS NULL OR w.target_language = $2)
                AND ($3::text IS NULL OR w.stage = $3)
-               AND ($4::text IS NULL OR w.lemma = $4)
+               AND ($4::bigint IS NULL OR w.id = $4)
                AND w.id > $5
              ORDER BY w.id
              LIMIT $6",
         )
-        .bind(learner_id)
-        .bind(target_language)
-        .bind(stage.map(stage_to_db))
-        .bind(lemma)
-        .bind(after_id)
-        .bind(limit)
+        .bind(query.learner_id)
+        .bind(query.target_language)
+        .bind(query.stage.map(Stage::as_str))
+        .bind(query.word_id)
+        .bind(query.after_id)
+        .bind(query.limit)
         .fetch_all(&self.pool)
         .await
         .map_err(internal)?;
 
         rows.into_iter()
-            .map(|(id, target_language, lemma, stage, count, meanings)| {
+            .map(|row| {
+                let stage = Stage::parse(&row.stage)
+                    .ok_or_else(|| internal(format!("unknown stage in database: {}", row.stage)))?;
                 let word = pb::Word {
-                    target_language,
-                    lemma,
-                    stage: stage_to_pb(stage_from_db(&stage)?) as i32,
-                    encounter_count: u32::try_from(count).map_err(internal)?,
-                    meanings,
+                    target_language: row.target_language,
+                    lemma: row.lemma,
+                    stage: stage_to_pb(stage) as i32,
+                    encounter_count: u32::try_from(row.encounter_count).map_err(internal)?,
+                    meanings: row.meanings,
                 };
-                Ok((id, word))
+                Ok((row.id, word))
             })
             .collect()
     }
@@ -229,23 +251,6 @@ fn internal(err: impl std::fmt::Display) -> Status {
     Status::internal(err.to_string())
 }
 
-fn stage_to_db(stage: Stage) -> &'static str {
-    match stage {
-        Stage::Tracked => "tracked",
-        Stage::Active => "active",
-        Stage::Known => "known",
-    }
-}
-
-fn stage_from_db(stage: &str) -> Result<Stage, Status> {
-    match stage {
-        "tracked" => Ok(Stage::Tracked),
-        "active" => Ok(Stage::Active),
-        "known" => Ok(Stage::Known),
-        other => Err(internal(format!("unknown stage in database: {other}"))),
-    }
-}
-
 fn stage_to_pb(stage: Stage) -> pb::Stage {
     match stage {
         Stage::Tracked => pb::Stage::Tracked,
@@ -256,10 +261,5 @@ fn stage_to_pb(stage: Stage) -> pb::Stage {
 
 /// `None` for STAGE_UNSPECIFIED.
 fn stage_from_pb(stage: pb::Stage) -> Option<Stage> {
-    match stage {
-        pb::Stage::Unspecified => None,
-        pb::Stage::Tracked => Some(Stage::Tracked),
-        pb::Stage::Active => Some(Stage::Active),
-        pb::Stage::Known => Some(Stage::Known),
-    }
+    Stage::ALL.into_iter().find(|s| stage_to_pb(*s) == stage)
 }

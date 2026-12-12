@@ -1,6 +1,5 @@
 //! gRPC test harness: a real server on a fresh Postgres database (from `#[sqlx::test]`),
 //! driven only through the generated client, with a clock the test controls.
-#![allow(dead_code)]
 
 use std::sync::Arc;
 
@@ -17,6 +16,7 @@ use vocab_server::{ManualClock, VocabularyReviewService};
 
 pub struct TestApp {
     pub client: VocabularyReviewClient<Channel>,
+    #[allow(dead_code)] // no #2 behaviour depends on time; later tickets' tests drive it
     pub clock: ManualClock,
 }
 
