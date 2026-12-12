@@ -1,0 +1,15 @@
+[package]
+name = "vocab-server"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+vocab-core.workspace = true
+vocab-proto.workspace = true
+tonic.workspace = true
+tokio.workspace = true
+chrono = "0.4"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "chrono", "macros", "migrate"] }
+
+[dev-dependencies]
+tokio-stream = { version = "0.1", features = ["net"] }

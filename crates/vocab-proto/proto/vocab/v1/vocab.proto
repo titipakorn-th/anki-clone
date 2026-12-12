@@ -1,0 +1,62 @@
+syntax = "proto3";
+
+package vocab.v1;
+
+// The vocabulary review service. Terms follow GLOSSARY.md.
+service VocabularyReview {
+  // Records one Encounter a Learner had with a Word, creating the Learner and Word as needed.
+  rpc RecordEncounter(RecordEncounterRequest) returns (RecordEncounterResponse);
+  // Lists a Learner's Words. Never creates a Learner.
+  rpc ListWords(ListWordsRequest) returns (ListWordsResponse);
+}
+
+enum Stage {
+  STAGE_UNSPECIFIED = 0;
+  STAGE_TRACKED = 1;
+  STAGE_ACTIVE = 2;
+  STAGE_KNOWN = 3;
+}
+
+message Word {
+  string target_language = 1;
+  // The normalised lemma (Unicode NFC + case folding).
+  string lemma = 2;
+  Stage stage = 3;
+  uint32 encounter_count = 4;
+  repeated string meanings = 5;
+}
+
+message RecordEncounterRequest {
+  string learner_id = 1;
+  string target_language = 2;
+  string lemma = 3;
+  string surface_form = 4;
+  optional string sentence = 5;
+  string source_service = 6;
+  repeated string meanings = 7;
+  // A repeated request id for the same Learner is ignored, so retries are not counted twice.
+  optional string request_id = 8;
+}
+
+message RecordEncounterResponse {
+  // The Word the Encounter landed on. For a repeated request id, the Word of the original Encounter.
+  Word word = 1;
+}
+
+message ListWordsRequest {
+  string learner_id = 1;
+  // Empty means every target language.
+  string target_language = 2;
+  // STAGE_UNSPECIFIED means every stage.
+  Stage stage = 3;
+  // 0 means the default page size.
+  uint32 page_size = 4;
+  // The next_page_token of the previous page; empty for the first page.
+  string page_token = 5;
+}
+
+message ListWordsResponse {
+  repeated Word words = 1;
+  // Empty when there are no more pages.
+  string next_page_token = 2;
+}

@@ -1,0 +1,10 @@
+[workspace]
+resolver = "2"
+members = ["crates/vocab-core", "crates/vocab-proto", "crates/vocab-server"]
+
+[workspace.dependencies]
+vocab-core = { path = "crates/vocab-core" }
+vocab-proto = { path = "crates/vocab-proto" }
+tonic = "0.12"
+prost = "0.13"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }

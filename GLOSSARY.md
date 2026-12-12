@@ -50,6 +50,10 @@ _Avoid_: Score, rating, result, ease
 
 ### Word lifecycle
 
+**Stage**:
+Where a word is in its lifecycle: Tracked, Active or Known.
+_Avoid_: Status, state, phase
+
 **Tracked**:
 A word that has been encountered fewer times than the learner's encounter threshold, and so is not yet reviewed.
 _Avoid_: Pending, candidate, inbox
