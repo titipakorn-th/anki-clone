@@ -9,10 +9,11 @@ use vocab_core::{
     Stage, DEFAULT_ENCOUNTER_THRESHOLD,
 };
 use vocab_proto::v1::{
-    self as pb, vocabulary_review_server::VocabularyReview, DueWord, GetDueWordsRequest,
-    GetDueWordsResponse, GetSettingsRequest, GetSettingsResponse, ListWordsRequest,
-    ListWordsResponse, RecordEncounterRequest, RecordEncounterResponse, SubmitReviewRequest,
-    SubmitReviewResponse, UpdateSettingsRequest, UpdateSettingsResponse,
+    self as pb, vocabulary_review_server::VocabularyReview, DueWord, EraseLearnerRequest,
+    EraseLearnerResponse, GetDueWordsRequest, GetDueWordsResponse, GetSettingsRequest,
+    GetSettingsResponse, ListWordsRequest, ListWordsResponse, RecordEncounterRequest,
+    RecordEncounterResponse, SubmitReviewRequest, SubmitReviewResponse, UpdateSettingsRequest,
+    UpdateSettingsResponse,
 };
 
 use crate::Clock;
@@ -61,9 +62,11 @@ impl VocabularyReview for VocabularyReviewService {
         let (threshold,): (i32,) =
             sqlx::query_as("SELECT encounter_threshold FROM learners WHERE id = $1 FOR SHARE")
                 .bind(&req.learner_id)
-                .fetch_one(&mut *tx)
+                .fetch_optional(&mut *tx)
                 .await
-                .map_err(internal)?;
+                .map_err(internal)?
+                // EraseLearner removed the Learner after the insert above saw it.
+                .ok_or_else(|| Status::aborted("the learner was erased concurrently, retry"))?;
         let (word_id,): (i64,) = sqlx::query_as(
             "INSERT INTO words (learner_id, target_language, lemma, stage, created_at)
              VALUES ($1, $2, $3, $4, $5)
@@ -489,6 +492,21 @@ impl VocabularyReview for VocabularyReviewService {
         tx.commit().await.map_err(internal)?;
 
         Ok(reviewed(next.due_at))
+    }
+
+    async fn erase_learner(
+        &self,
+        request: Request<EraseLearnerRequest>,
+    ) -> Result<Response<EraseLearnerResponse>, Status> {
+        let req = request.into_inner();
+        require("learner_id", &req.learner_id)?;
+        // Every table of learner data cascades from learners, directly or through words.
+        sqlx::query("DELETE FROM learners WHERE id = $1")
+            .bind(&req.learner_id)
+            .execute(&self.pool)
+            .await
+            .map_err(internal)?;
+        Ok(Response::new(EraseLearnerResponse {}))
     }
 }
 
