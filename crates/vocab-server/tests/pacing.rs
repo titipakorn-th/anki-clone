@@ -193,6 +193,10 @@ async fn the_limit_resets_at_the_learners_local_midnight(pool: PgPool) {
     assert_eq!(app.due_lemmas("ada").await, ["deux"]);
     assert!(app.due_lemmas("bob").await.is_empty());
 
+    // Reviewing again a Word first reviewed yesterday uses up nothing of today's limit.
+    app.review_good("ada", "un").await;
+    assert_eq!(app.due_lemmas("ada").await, ["deux"]);
+
     // The first Review of the new day uses up ada's new limit.
     app.review_good("ada", "deux").await;
     assert!(app.due_lemmas("ada").await.is_empty());

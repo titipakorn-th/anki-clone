@@ -368,11 +368,15 @@ impl VocabularyReview for VocabularyReviewService {
         let settings = self.settings(&self.pool, &req.learner_id).await?;
         // A New word counts against the limit on its first Review, in the learner's local day.
         let (first_reviewed_today,): (i64,) = sqlx::query_as(
-            "SELECT count(*) FROM (
-                 SELECT min(reviewed_at) AS first_reviewed_at FROM reviews
-                 WHERE learner_id = $1 GROUP BY word_id
-             ) first_reviews
-             WHERE first_reviewed_at >= date_trunc('day', $2 AT TIME ZONE $3) AT TIME ZONE $3",
+            "WITH today AS (
+                 SELECT date_trunc('day', $2 AT TIME ZONE $3) AT TIME ZONE $3 AS start
+             )
+             SELECT count(DISTINCT r.word_id) FROM reviews r, today
+             WHERE r.learner_id = $1 AND r.reviewed_at >= today.start
+               AND NOT EXISTS (
+                   SELECT 1 FROM reviews earlier
+                   WHERE earlier.word_id = r.word_id AND earlier.reviewed_at < today.start
+               )",
         )
         .bind(&req.learner_id)
         .bind(now)
