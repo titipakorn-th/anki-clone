@@ -50,5 +50,6 @@ pub fn encounter(learner: &str, lemma: &str) -> RecordEncounterRequest {
         source_service: "reader".into(),
         meanings: vec![],
         request_id: None,
+        deliberate: false,
     }
 }

@@ -1,0 +1,1 @@
+ALTER TABLE encounters ADD COLUMN deliberate BOOLEAN NOT NULL DEFAULT false;

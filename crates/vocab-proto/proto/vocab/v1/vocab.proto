@@ -8,6 +8,11 @@ service VocabularyReview {
   rpc RecordEncounter(RecordEncounterRequest) returns (RecordEncounterResponse);
   // Lists a Learner's Words. Never creates a Learner.
   rpc ListWords(ListWordsRequest) returns (ListWordsResponse);
+  // Reads a Learner's settings; an unknown Learner reads as the defaults. Never creates a Learner.
+  rpc GetSettings(GetSettingsRequest) returns (GetSettingsResponse);
+  // Changes the given settings, creating the Learner as needed. Lowering the encounter threshold
+  // makes Active every Tracked Word that now reaches it; raising it never moves a Word back.
+  rpc UpdateSettings(UpdateSettingsRequest) returns (UpdateSettingsResponse);
 }
 
 enum Stage {
@@ -36,6 +41,8 @@ message RecordEncounterRequest {
   repeated string meanings = 7;
   // A repeated request id for the same Learner is ignored, so retries are not counted twice.
   optional string request_id = 8;
+  // A Deliberate encounter: the Learner chose to save the Word, so it becomes Active at once.
+  bool deliberate = 9;
 }
 
 message RecordEncounterResponse {
@@ -59,4 +66,28 @@ message ListWordsResponse {
   repeated Word words = 1;
   // Empty when there are no more pages.
   string next_page_token = 2;
+}
+
+message Settings {
+  // Encounters a Word needs before it becomes Active. At least 1; default 1.
+  uint32 encounter_threshold = 1;
+}
+
+message GetSettingsRequest {
+  string learner_id = 1;
+}
+
+message GetSettingsResponse {
+  Settings settings = 1;
+}
+
+message UpdateSettingsRequest {
+  string learner_id = 1;
+  // Unset leaves the encounter threshold unchanged. Must be at least 1.
+  optional uint32 encounter_threshold = 2;
+}
+
+message UpdateSettingsResponse {
+  // The settings after the update.
+  Settings settings = 1;
 }

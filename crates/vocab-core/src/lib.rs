@@ -25,12 +25,24 @@ impl Stage {
         Stage::ALL.into_iter().find(|stage| stage.as_str() == name)
     }
 
-    /// The stage of a Word on its first Encounter.
-    // shortcut: always Active until the encounter threshold lands (later ticket).
-    pub fn on_first_encounter() -> Stage {
-        Stage::Active
+    /// The stage a Word moves to given its encounters: a Tracked Word becomes Active once its
+    /// encounter count reaches the encounter threshold, or at once on a deliberate encounter.
+    /// No other stage changes through encounters, so an Active Word never goes back to Tracked.
+    pub fn after_encounters(
+        self,
+        encounter_count: u32,
+        encounter_threshold: u32,
+        deliberate: bool,
+    ) -> Stage {
+        match self {
+            Stage::Tracked if deliberate || encounter_count >= encounter_threshold => Stage::Active,
+            stage => stage,
+        }
     }
 }
+
+/// The encounter threshold of a new learner.
+pub const DEFAULT_ENCOUNTER_THRESHOLD: u32 = 1;
 
 /// Normalises a lemma so that Words match regardless of case and Unicode form
 /// (ADR 0001): Unicode NFC plus case folding.
