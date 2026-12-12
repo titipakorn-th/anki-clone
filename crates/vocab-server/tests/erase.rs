@@ -35,12 +35,16 @@ fn full_encounter(learner: &str, lemma: &str, request_id: &str) -> RecordEncount
 }
 
 impl TestApp {
-    /// Seeds every kind of learner data: settings, Words in each stage, meanings,
-    /// Encounters (with sentences and request ids) and Reviews.
+    /// Seeds every kind of learner data: every setting, Tracked and Active Words, meanings,
+    /// Encounters (with sentences and request ids) and Reviews. Any new kind of learner data
+    /// must be seeded here too, so the erase tests prove it goes.
     async fn seed(&mut self, learner: &str) {
         let settings = UpdateSettingsRequest {
             learner_id: learner.into(),
             encounter_threshold: Some(2),
+            daily_new_word_limit: Some(5),
+            timezone: Some("Asia/Tokyo".into()),
+            target_retention: Some(0.8),
         };
         self.client.update_settings(settings).await.unwrap();
         // "chat" stays Tracked; "pain" and "vin" become Active.
@@ -102,7 +106,12 @@ async fn erasing_a_learner_removes_all_their_data(pool: PgPool) {
     let mut app = TestApp::start(pool).await;
     app.seed("ada").await;
     let defaults = app.settings("nobody").await;
-    assert_ne!(app.settings("ada").await, defaults);
+    let seeded = app.settings("ada").await;
+    // Every setting differs from its default, so a setting that survived erasure would show.
+    assert_ne!(seeded.encounter_threshold, defaults.encounter_threshold);
+    assert_ne!(seeded.daily_new_word_limit, defaults.daily_new_word_limit);
+    assert_ne!(seeded.timezone, defaults.timezone);
+    assert_ne!(seeded.target_retention, defaults.target_retention);
     assert_eq!(app.words("ada").await.len(), 3);
 
     app.client.erase_learner(erase("ada")).await.unwrap();
